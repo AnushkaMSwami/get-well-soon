@@ -1,0 +1,6 @@
+{
+  "name": "Get Well Soon",
+  "description": "Online Health Checkup Booking and Management System with General, Patient, and Doctor portals, ML symptom checker, hospital recommender, real-time consultation chat, and WebRTC voice/video calls.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

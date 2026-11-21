@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Get Well Soon — Doctor Dashboard</title>
+  <link rel="stylesheet" href="../assets/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="../general/index.html" class="brand">Get Well Soon</a>
+      <nav class="nav-links">
+        <a href="../general/index.html">Public Directory</a>
+        <a href="../patient/dashboard.html">Patient Portal</a>
+      </nav>
+      <span class="muted">Doctor Portal</span>
+    </div>
+  </header>
+
+  <main class="container section">
+    <h1>Doctor Schedule &amp; Consultations</h1>
+    <section class="card form-stack">
+      <h2>Doctor Sign In</h2>
+      <input id="docLoginId" type="text" placeholder="Official Email or Mobile" />
+      <input id="docLoginPass" type="password" placeholder="Password" />
+      <button id="docLoginBtn" class="btn-primary" type="button">Sign In</button>
+      <p id="docStatus" class="muted"></p>
+    </section>
+  </main>
+
+  <script type="module">
+    import { gwsApi } from '../assets/js/api.js';
+
+    document.getElementById('docLoginBtn').addEventListener('click', async () => {
+      try {
+        const res = await gwsApi.request('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            identifier: document.getElementById('docLoginId').value,
+            password: document.getElementById('docLoginPass').value,
+          }),
+        });
+        gwsApi.token = res.token;
+        document.getElementById('docStatus').textContent = `Signed in as ${res.name}`;
+      } catch (e) {
+        document.getElementById('docStatus').textContent = e.message;
+      }
+    });
+  </script>
+</body>
+</html>

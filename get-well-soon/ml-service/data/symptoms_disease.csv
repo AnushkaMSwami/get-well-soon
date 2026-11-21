@@ -1,0 +1,37 @@
+fever,cough,shortness_of_breath,chest_pain,palpitations,headache,migraine_aura,dizziness,numbness,skin_rash,itching,hair_fall,acne,joint_pain,back_pain,swelling,stomach_pain,acidity,nausea,fatigue,weight_loss,blurred_vision,sore_throat,high_blood_pressure,excessive_thirst,anxiety,insomnia,disease,recommended_speciality
+0,0,1,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,Hypertensive Heart Strain,Cardiology
+0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,Hypertensive Heart Strain,Cardiology
+0,0,0,1,1,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,Hypertensive Heart Strain,Cardiology
+0,0,1,1,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,Hypertensive Heart Strain,Cardiology
+0,0,0,0,0,1,1,1,1,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,0,Migraine / Tension Cephalalgia,Neurology
+0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,1,Migraine / Tension Cephalalgia,Neurology
+0,0,0,0,0,1,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,Migraine / Tension Cephalalgia,Neurology
+0,0,0,0,0,1,0,1,1,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,Migraine / Tension Cephalalgia,Neurology
+0,0,0,0,0,0,0,0,0,1,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,Atopic Dermatitis / Scalp Folliculitis,Skin and Hair Specialist
+0,0,0,0,0,0,0,0,0,1,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,Atopic Dermatitis / Scalp Folliculitis,Skin and Hair Specialist
+0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,Atopic Dermatitis / Scalp Folliculitis,Skin and Hair Specialist
+0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,Atopic Dermatitis / Scalp Folliculitis,Skin and Hair Specialist
+1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,Upper Respiratory Infection / Bronchitis,Pulmonology
+1,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,Upper Respiratory Infection / Bronchitis,Pulmonology
+0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,Upper Respiratory Infection / Bronchitis,Pulmonology
+1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,0,Upper Respiratory Infection / Bronchitis,Pulmonology
+1,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,1,1,0,0,1,0,0,0,0,Viral Pyrexia,General Medicine
+1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,Viral Pyrexia,General Medicine
+1,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,0,1,0,0,0,0,Viral Pyrexia,General Medicine
+1,0,0,0,0,1,0,1,0,0,0,0,0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,Viral Pyrexia,General Medicine
+0,0,0,0,0,0,0,0,1,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,Osteoarthritis / Musculoskeletal Strain,Orthopedics
+0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,0,0,0,Osteoarthritis / Musculoskeletal Strain,Orthopedics
+0,0,0,0,0,0,0,0,1,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,Osteoarthritis / Musculoskeletal Strain,Orthopedics
+0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,Osteoarthritis / Musculoskeletal Strain,Orthopedics
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,Gastritis / Acid Reflux (GERD),General Medicine
+0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,0,0,0,0,0,Gastritis / Acid Reflux (GERD),General Medicine
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,Gastritis / Acid Reflux (GERD),General Medicine
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,Gastritis / Acid Reflux (GERD),General Medicine
+0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,1,0,0,1,0,0,Type 2 Diabetes / Endocrine Imbalance,Endocrinology
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,1,0,0,Type 2 Diabetes / Endocrine Imbalance,Endocrinology
+0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,0,0,0,1,0,0,Type 2 Diabetes / Endocrine Imbalance,Endocrinology
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,1,0,0,Type 2 Diabetes / Endocrine Imbalance,Endocrinology
+0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,0,1,0,0,0,0,0,1,1,Chronic Stress / Lifestyle Imbalance,Ayurveda (BAMS)
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,1,1,Chronic Stress / Lifestyle Imbalance,Ayurveda (BAMS)
+0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,1,1,Chronic Stress / Lifestyle Imbalance,Ayurveda (BAMS)
+0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,1,Chronic Stress / Lifestyle Imbalance,Ayurveda (BAMS)

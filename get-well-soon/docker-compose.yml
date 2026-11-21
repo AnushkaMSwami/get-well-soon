@@ -1,0 +1,73 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-get_well_soon}
+      MYSQL_USER: ${MYSQL_USER:-gws_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+      - ./database/views_triggers_procedures.sql:/docker-entrypoint-initdb.d/02_routines.sql
+      - ./database/seed.sql:/docker-entrypoint-initdb.d/03_seed.sql
+
+  ml-service:
+    image: python:3.11-slim
+    working_dir: /app
+    volumes:
+      - ./ml-service:/app
+    command: sh -c "pip install -r requirements.txt && python train.py && python app.py"
+    ports:
+      - "5001:5001"
+
+  backend-node:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./backend-node:/app
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-get_well_soon}
+      MYSQL_USER: ${MYSQL_USER:-gws_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      ML_SERVICE_URL: http://ml-service:5001
+    command: sh -c "npm install && npm start"
+    ports:
+      - "4000:4000"
+    depends_on:
+      - mysql
+      - ml-service
+
+  php-portal:
+    image: php:8.3-apache
+    volumes:
+      - ./php-portal:/var/www/html/php-portal
+      - ./frontend:/var/www/html/frontend
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-get_well_soon}
+      MYSQL_USER: ${MYSQL_USER:-gws_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    command: sh -c "docker-php-ext-install pdo_mysql && apache2-foreground"
+    ports:
+      - "8080:80"
+    depends_on:
+      - mysql
+
+  reminder-java:
+    image: maven:3.9-eclipse-temurin-17
+    working_dir: /app
+    volumes:
+      - ./reminder-java:/app
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-get_well_soon}
+      MYSQL_USER: ${MYSQL_USER:-gws_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    command: mvn spring-boot:run
+    depends_on:
+      - mysql

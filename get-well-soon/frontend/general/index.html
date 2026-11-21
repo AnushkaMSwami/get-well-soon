@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Get Well Soon — Public Portal</title>
+  <link rel="stylesheet" href="../assets/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="index.html" class="brand">Get Well Soon</a>
+      <nav class="nav-links">
+        <a href="#doctors">Doctors</a>
+        <a href="#hospitals">Hospitals</a>
+        <a href="../patient/dashboard.html">Patient Portal</a>
+        <a href="../doctor/dashboard.html">Doctor Portal</a>
+      </nav>
+      <a href="../patient/dashboard.html" class="btn-primary">Book Appointment</a>
+    </div>
+  </header>
+
+  <main class="container section">
+    <section class="hero-card">
+      <h1>Book Health Checkups &amp; Verified Specialists</h1>
+      <p>Filter approved doctors and multispecialty hospitals across Indian cities.</p>
+      <div class="search-row">
+        <select id="cityFilter">
+          <option value="">All Cities</option>
+          <option value="Mumbai">Mumbai</option>
+          <option value="Pune">Pune</option>
+          <option value="Bengaluru">Bengaluru</option>
+          <option value="Delhi">Delhi</option>
+          <option value="Hyderabad">Hyderabad</option>
+          <option value="Chennai">Chennai</option>
+        </select>
+        <input id="specFilter" type="text" placeholder="Speciality (e.g. Cardiology)" />
+        <button id="filterBtn" class="btn-primary" type="button">Search</button>
+      </div>
+    </section>
+
+    <section id="doctors" class="section">
+      <h2>Top Doctors</h2>
+      <div id="doctorGrid" class="grid-3"></div>
+    </section>
+
+    <section id="hospitals" class="section">
+      <h2>Hospitals</h2>
+      <div id="hospitalGrid" class="grid-4"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">Get Well Soon · About · Contact · Privacy Policy</div>
+  </footer>
+
+  <script type="module">
+    import { gwsApi } from '../assets/js/api.js';
+
+    async function loadDirectory() {
+      const city = document.getElementById('cityFilter').value;
+      const spec = document.getElementById('specFilter').value.trim();
+      const qs = new URLSearchParams();
+      if (city) qs.set('city', city);
+      if (spec) qs.set('speciality', spec);
+
+      const { doctors } = await gwsApi.request(`/api/doctors?${qs.toString()}`);
+      const dGrid = document.getElementById('doctorGrid');
+      dGrid.replaceChildren(...doctors.map((d) => {
+        const card = document.createElement('article');
+        card.className = 'card';
+        const h3 = document.createElement('h3');
+        h3.textContent = d.full_name;
+        const p1 = document.createElement('p');
+        p1.className = 'muted';
+        p1.textContent = `${d.speciality} · ${d.degree}`;
+        const p2 = document.createElement('p');
+        p2.className = 'mono';
+        p2.textContent = `Age ${d.age} · ${d.experience_years} yrs exp · ₹${d.consultation_fee}`;
+        const p3 = document.createElement('p');
+        p3.textContent = `${d.working_hospital_name} (${d.city})`;
+        card.append(h3, p1, p2, p3);
+        return card;
+      }));
+
+      const { hospitals } = await gwsApi.request('/api/hospitals');
+      const hGrid = document.getElementById('hospitalGrid');
+      hGrid.replaceChildren(...hospitals.map((h) => {
+        const card = document.createElement('article');
+        card.className = 'card';
+        const h3 = document.createElement('h3');
+        h3.textContent = h.name;
+        const p1 = document.createElement('p');
+        p1.className = 'muted';
+        p1.textContent = `${h.city} · ★ ${h.rating}`;
+        const p2 = document.createElement('p');
+        p2.className = 'mono';
+        p2.textContent = h.reception_phone;
+        card.append(h3, p1, p2);
+        return card;
+      }));
+    }
+
+    document.getElementById('filterBtn').addEventListener('click', loadDirectory);
+    loadDirectory().catch(() => {});
+  </script>
+</body>
+</html>
