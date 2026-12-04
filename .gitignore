@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+migration-backup/
+server/*.backup.ts
+data/
