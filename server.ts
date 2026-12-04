@@ -8,7 +8,8 @@ import { Server as SocketIOServer } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
 import 'dotenv/config';
 
-import { db, initDatabase } from './server/db.ts';
+import { pool, testDatabaseConnection, allowedOrigins } from './server/mysql.ts';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import {
   hashPassword,
   verifyPassword,
@@ -24,15 +25,66 @@ import {
   type HospitalCandidate,
 } from './server/mlEngine.ts';
 
-initDatabase();
+
+type DbRow = RowDataPacket & Record<string, any>;
+async function queryRows<T extends DbRow = DbRow>(sql: string, params: unknown[] = []): Promise<T[]> {
+  const [rows] = await pool.execute<T[]>(sql, params as any[]);
+  return rows;
+}
+async function queryOne<T extends DbRow = DbRow>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+  const rows = await queryRows<T>(sql, params);
+  return rows[0];
+}
+async function execute(sql: string, params: unknown[] = []): Promise<ResultSetHeader> {
+  const [result] = await pool.execute<ResultSetHeader>(sql, params as any[]);
+  return result;
+}
+
+// Process-local deduplication: entries expire after 24 hours and the cache is
+// capped at 10,000 keys. Restarts and multiple server instances have separate caches.
+const chatDeduplication = new Map<string, number>();
+const CHAT_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
+const CHAT_DEDUP_MAX_ENTRIES = 10_000;
+let lastChatCacheCleanup = 0;
+function hasRecentChatMessage(key: string): boolean {
+  const now = Date.now();
+  if (now - lastChatCacheCleanup > 60_000) {
+    for (const [cacheKey, expiresAt] of chatDeduplication) if (expiresAt <= now) chatDeduplication.delete(cacheKey);
+    lastChatCacheCleanup = now;
+  }
+  return (chatDeduplication.get(key) || 0) > now;
+}
+function rememberChatMessage(key: string): void {
+  const now = Date.now();
+  if (chatDeduplication.size >= CHAT_DEDUP_MAX_ENTRIES) {
+    for (const [cacheKey, expiresAt] of chatDeduplication) {
+      if (expiresAt <= now || chatDeduplication.size >= CHAT_DEDUP_MAX_ENTRIES * 0.8) chatDeduplication.delete(cacheKey);
+      if (chatDeduplication.size < CHAT_DEDUP_MAX_ENTRIES * 0.8) break;
+    }
+  }
+  chatDeduplication.set(key, now + CHAT_DEDUP_TTL_MS);
+}
+function forgetChatMessage(key: string): void { chatDeduplication.delete(key); }
 
 const app = express();
 const server = http.createServer(app);
 const io = new SocketIOServer(server, {
   cors: {
-    origin: true,
+    origin: allowedOrigins,
     methods: ['GET', 'POST'],
   },
+});
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+  }
+  if (req.method === 'OPTIONS') { res.sendStatus(origin && !allowedOrigins.includes(origin) ? 403 : 204); return; }
+  next();
 });
 
 app.use(express.json({ limit: '4mb' }));
@@ -64,7 +116,7 @@ const upload = multer({
   },
 });
 
-app.get('/api/uploads/:filename', (req, res) => {
+app.get('/api/uploads/:filename', async (req, res) => {
   const filename = path.basename(String(req.params.filename || ''));
   const resolved = path.resolve(UPLOADS_DIR, filename);
   if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
@@ -78,17 +130,13 @@ app.get('/api/uploads/:filename', (req, res) => {
 // PUBLIC / GENERAL PORTAL ROUTES
 // ==========================================
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
   res.json({ status: 'ok', service: 'get-well-soon-api' });
 });
 
-app.get('/api/meta', (_req, res) => {
-  const cities = db
-    .prepare(`SELECT DISTINCT city FROM hospitals ORDER BY city ASC`)
-    .all() as Array<{ city: string }>;
-  const specialities = db
-    .prepare(`SELECT id, name, description FROM specialities ORDER BY name ASC`)
-    .all();
+app.get('/api/meta', async (_req, res) => {
+  const cities = await queryRows(`SELECT DISTINCT city FROM hospitals ORDER BY city ASC`, []) as Array<{ city: string }>;
+  const specialities = await queryRows(`SELECT id, name, description FROM specialities ORDER BY name ASC`, []);
   res.json({
     cities: cities.map((c) => c.city),
     specialities,
@@ -96,7 +144,7 @@ app.get('/api/meta', (_req, res) => {
   });
 });
 
-app.get('/api/doctors', (req, res) => {
+app.get('/api/doctors', async (req, res) => {
   const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
   const speciality = typeof req.query.speciality === 'string' ? req.query.speciality.trim() : '';
   const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -130,11 +178,11 @@ app.get('/api/doctors', (req, res) => {
   }
 
   sql += ` ORDER BY d.rating DESC, d.experience_years DESC`;
-  const doctors = db.prepare(sql).all(...params);
+  const doctors = await queryRows(sql, [...params]);
   res.json({ doctors });
 });
 
-app.get('/api/doctors/:id/slots', (req, res) => {
+app.get('/api/doctors/:id/slots', async (req, res) => {
   const doctorId = Number(req.params.id);
   const date = typeof req.query.date === 'string' ? req.query.date : '';
   let sql = `
@@ -148,11 +196,11 @@ app.get('/api/doctors/:id/slots', (req, res) => {
     params.push(date);
   }
   sql += ` ORDER BY slot_date ASC, slot_time ASC`;
-  const slots = db.prepare(sql).all(...params);
+  const slots = await queryRows(sql, [...params]);
   res.json({ slots });
 });
 
-app.get('/api/hospitals', (req, res) => {
+app.get('/api/hospitals', async (req, res) => {
   const city = typeof req.query.city === 'string' ? req.query.city.trim() : '';
   const search = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
@@ -168,35 +216,36 @@ app.get('/api/hospitals', (req, res) => {
     params.push(city);
   }
   if (search) {
-    sql += ` AND (LOWER(h.name) LIKE LOWER(?) OR LOWER(h.city) LIKE LOWER(?) OR LOWER(h.departments_json) LIKE LOWER(?))`;
+    sql += ` AND (LOWER(h.name) LIKE LOWER(?) OR LOWER(h.city) LIKE LOWER(?) OR EXISTS (
+      SELECT 1 FROM hospital_departments hd JOIN specialities s ON s.id = hd.speciality_id
+      WHERE hd.hospital_id = h.id AND LOWER(s.name) LIKE LOWER(?)
+    ))`;
     const like = `%${search}%`;
     params.push(like, like, like);
   }
   sql += ` ORDER BY h.rating DESC`;
-  const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-
-  const hospitals = rows.map((h) => ({
-    ...h,
-    departments: JSON.parse(String(h.departments_json || '[]')),
-  }));
+  const rows = await queryRows(sql, [...params]) as Array<Record<string, unknown>>;
+  const departmentRows = await queryRows(`SELECT hd.hospital_id, s.name FROM hospital_departments hd JOIN specialities s ON s.id = hd.speciality_id ORDER BY s.name`, []);
+  const departmentsByHospital = new Map<number, string[]>();
+  for (const row of departmentRows) {
+    const key = Number(row.hospital_id);
+    departmentsByHospital.set(key, [...(departmentsByHospital.get(key) || []), String(row.name)]);
+  }
+  const hospitals = rows.map((h) => ({ ...h, departments: departmentsByHospital.get(Number(h.id)) || [] }));
   res.json({ hospitals });
 });
 
-app.get('/api/hospitals/:id', (req, res) => {
+app.get('/api/hospitals/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const hospital = db.prepare(`SELECT * FROM hospitals WHERE id = ?`).get(id) as
+  const hospital = await queryOne(`SELECT * FROM hospitals WHERE id = ?`, [id]) as
     | Record<string, unknown>
     | undefined;
   if (!hospital) {
     res.status(404).json({ error: 'Hospital not found' });
     return;
   }
-  const images = db
-    .prepare(`SELECT id, image_url, caption, is_primary FROM hospital_images WHERE hospital_id = ?`)
-    .all(id);
-  const doctors = db
-    .prepare(
-      `
+  const images = await queryRows(`SELECT id, image_url, caption, is_primary FROM hospital_images WHERE hospital_id = ?`, [id]);
+  const doctors = await queryRows(`
       SELECT d.id, u.full_name, d.age, d.degree, s.name AS speciality,
              d.experience_years, d.profile_photo_url, d.consultation_fee, d.rating
       FROM doctor_hospital dh
@@ -204,37 +253,33 @@ app.get('/api/hospitals/:id', (req, res) => {
       JOIN users u ON u.id = d.user_id
       JOIN specialities s ON s.id = d.speciality_id
       WHERE dh.hospital_id = ? AND d.approval_status = 'Approved'
-    `
-    )
-    .all(id);
+    `, [id]);
 
   res.json({
     hospital: {
       ...hospital,
-      departments: JSON.parse(String(hospital.departments_json || '[]')),
+      departments: (await queryRows(`SELECT s.name FROM hospital_departments hd JOIN specialities s ON s.id = hd.speciality_id WHERE hd.hospital_id = ? ORDER BY s.name`, [id])).map((row) => String(row.name)),
       images,
       doctors,
     },
   });
 });
 
-app.post('/api/hospitals/:id/inquiries', (req, res) => {
+app.post('/api/hospitals/:id/inquiries', async (req, res) => {
   const hospitalId = Number(req.params.id);
   const { callerName, callerPhone, message } = req.body || {};
   if (!callerName || !callerPhone || !message) {
     res.status(400).json({ error: 'Name, phone number, and inquiry message are required' });
     return;
   }
-  const exists = db.prepare(`SELECT id, name, reception_phone FROM hospitals WHERE id = ?`).get(hospitalId) as
+  const exists = await queryOne(`SELECT id, name, reception_phone FROM hospitals WHERE id = ?`, [hospitalId]) as
     | { id: number; name: string; reception_phone: string }
     | undefined;
   if (!exists) {
     res.status(404).json({ error: 'Hospital not found' });
     return;
   }
-  db.prepare(
-    `INSERT INTO hospital_inquiries (hospital_id, caller_name, caller_phone, inquiry_message) VALUES (?, ?, ?, ?)`
-  ).run(hospitalId, String(callerName).trim(), String(callerPhone).trim(), String(message).trim());
+  await execute(`INSERT INTO hospital_inquiries (hospital_id, caller_name, caller_phone, inquiry_message) VALUES (?, ?, ?, ?)`, [hospitalId, String(callerName).trim(), String(callerPhone).trim(), String(message).trim()]);
 
   res.status(201).json({
     message: `Inquiry logged for ${exists.name}. You can also call reception directly at ${exists.reception_phone}.`,
@@ -245,7 +290,7 @@ app.post('/api/hospitals/:id/inquiries', (req, res) => {
 // AUTHENTICATION & OTP FORGOT PASSWORD
 // ==========================================
 
-app.post('/api/auth/patient/register', (req, res) => {
+app.post('/api/auth/patient/register', async (req, res) => {
   const { fullName, age, mobile, email, address, city, pincode, password } = req.body || {};
   if (!fullName || !age || !mobile || !address || !city || !pincode || !password) {
     res.status(400).json({ error: 'All required patient profile fields must be provided' });
@@ -259,24 +304,29 @@ app.post('/api/auth/patient/register', (req, res) => {
   const cleanMobile = String(mobile).trim();
   const cleanEmail = email && String(email).trim() ? String(email).trim().toLowerCase() : null;
 
-  const existing = db
-    .prepare(`SELECT id FROM users WHERE mobile = ? OR (email IS NOT NULL AND email = ?)`)
-    .get(cleanMobile, cleanEmail);
+  const existing = await queryOne(`SELECT id FROM users WHERE mobile = ? OR (email IS NOT NULL AND email = ?)`, [cleanMobile, cleanEmail]);
   if (existing) {
     res.status(409).json({ error: 'An account with this mobile number or email already exists' });
     return;
   }
 
   const passwordHash = hashPassword(String(password));
-  const uRes = db
-    .prepare(`INSERT INTO users (role, full_name, email, mobile, password_hash) VALUES ('patient', ?, ?, ?, ?)`)
-    .run(String(fullName).trim(), cleanEmail, cleanMobile, passwordHash);
-  const userId = Number(uRes.lastInsertRowid);
-
-  const pRes = db
-    .prepare(`INSERT INTO patients (user_id, age, address, city, pincode) VALUES (?, ?, ?, ?, ?)`)
-    .run(userId, Number(age), String(address).trim(), String(city).trim(), String(pincode).trim());
-  const patientId = Number(pRes.lastInsertRowid);
+  const connection = await pool.getConnection();
+  let userId: number;
+  let patientId: number;
+  try {
+    await connection.beginTransaction();
+    const [uRes] = await connection.execute<ResultSetHeader>(`INSERT INTO users (role, full_name, email, mobile, password_hash) VALUES ('patient', ?, ?, ?, ?)`, [String(fullName).trim(), cleanEmail, cleanMobile, passwordHash]);
+    userId = Number(uRes.insertId);
+    const [pRes] = await connection.execute<ResultSetHeader>(`INSERT INTO patients (user_id, age, address, city, pincode) VALUES (?, ?, ?, ?, ?)`, [userId, Number(age), String(address).trim(), String(city).trim(), String(pincode).trim()]);
+    patientId = Number(pRes.insertId);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
 
   const token = signToken({
     userId,
@@ -310,7 +360,7 @@ app.post(
     { name: 'profilePhoto', maxCount: 1 },
     { name: 'proofDocument', maxCount: 1 },
   ]),
-  (req, res) => {
+  async (req, res) => {
     const {
       fullName,
       age,
@@ -344,9 +394,7 @@ app.post(
     const cleanMobile = String(mobile).trim();
     const cleanEmail = String(email).trim().toLowerCase();
 
-    const existing = db
-      .prepare(`SELECT id FROM users WHERE mobile = ? OR email = ?`)
-      .get(cleanMobile, cleanEmail);
+    const existing = await queryOne(`SELECT id FROM users WHERE mobile = ? OR email = ?`, [cleanMobile, cleanEmail]);
     if (existing) {
       res.status(409).json({ error: 'A user with this official mobile or email already exists' });
       return;
@@ -361,58 +409,33 @@ app.post(
       return;
     }
 
-    let specRow = db.prepare(`SELECT id FROM specialities WHERE LOWER(name) = LOWER(?)`).get(String(speciality).trim()) as
+    let specRow = await queryOne(`SELECT id FROM specialities WHERE LOWER(name) = LOWER(?)`, [String(speciality).trim()]) as
       | { id: number }
       | undefined;
     if (!specRow) {
-      const sRes = db
-        .prepare(`INSERT INTO specialities (name, description) VALUES (?, ?)`)
-        .run(String(speciality).trim(), 'Specialist clinical practice');
-      specRow = { id: Number(sRes.lastInsertRowid) };
+      const sRes = await execute(`INSERT INTO specialities (name, description) VALUES (?, ?)`, [String(speciality).trim(), 'Specialist clinical practice']);
+      specRow = { id: Number(sRes.insertId) };
     }
 
     const passwordHash = hashPassword(String(password));
-    const uRes = db
-      .prepare(`INSERT INTO users (role, full_name, email, mobile, password_hash) VALUES ('doctor', ?, ?, ?, ?)`)
-      .run(String(fullName).trim(), cleanEmail, cleanMobile, passwordHash);
-    const userId = Number(uRes.lastInsertRowid);
+    const uRes = await execute(`INSERT INTO users (role, full_name, email, mobile, password_hash) VALUES ('doctor', ?, ?, ?, ?)`, [String(fullName).trim(), cleanEmail, cleanMobile, passwordHash]);
+    const userId = Number(uRes.insertId);
 
     const photoUrl = photoFile
       ? `/api/uploads/${photoFile.filename}`
       : '/src/assets/images/doctor_neuro_male_1795280568664.jpg';
     const proofUrl = `/api/uploads/${proofFile.filename}`;
 
-    const dRes = db
-      .prepare(
-        `INSERT INTO doctors (user_id, age, degree, speciality_id, experience_years, working_hospital_name, city, profile_photo_url, consultation_fee, approval_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')`
-      )
-      .run(
-        userId,
-        Number(age),
-        String(degree).trim(),
-        specRow.id,
-        Number(experienceYears),
-        String(workingHospitalName).trim(),
-        String(city).trim(),
-        photoUrl,
-        Number(consultationFee || 700)
-      );
-    const doctorId = Number(dRes.lastInsertRowid);
+    const dRes = await execute(`INSERT INTO doctors (user_id, age, degree, speciality_id, experience_years, working_hospital_name, city, profile_photo_url, consultation_fee, approval_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')`, [userId, Number(age), String(degree).trim(), specRow.id, Number(experienceYears), String(workingHospitalName).trim(), String(city).trim(), photoUrl, Number(consultationFee || 700)]);
+    const doctorId = Number(dRes.insertId);
 
-    db.prepare(
-      `INSERT INTO doctor_documents (doctor_id, document_type, file_url, file_name) VALUES (?, ?, ?, ?)`
-    ).run(doctorId, 'Degree Certificate / Medical Council Proof', proofUrl, proofFile.originalname);
+    await execute(`INSERT INTO doctor_documents (doctor_id, document_type, file_url, file_name) VALUES (?, ?, ?, ?)`, [doctorId, 'Degree Certificate / Medical Council Proof', proofUrl, proofFile.originalname]);
 
     // Link to matching hospital in that city if one exists
-    const hospRow = db
-      .prepare(`SELECT id FROM hospitals WHERE LOWER(city) = LOWER(?) LIMIT 1`)
-      .get(String(city).trim()) as { id: number } | undefined;
+    const hospRow = await queryOne(`SELECT id FROM hospitals WHERE LOWER(city) = LOWER(?) LIMIT 1`, [String(city).trim()]) as { id: number } | undefined;
     if (hospRow) {
-      db.prepare(`INSERT OR IGNORE INTO doctor_hospital (doctor_id, hospital_id, is_primary) VALUES (?, ?, 1)`).run(
-        doctorId,
-        hospRow.id
-      );
+      await execute(`INSERT IGNORE INTO doctor_hospital (doctor_id, hospital_id, is_primary) VALUES (?, ?, 1)`, [doctorId, hospRow.id]);
     }
 
     const token = signToken({
@@ -440,7 +463,7 @@ app.post(
   }
 );
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const { identifier, password, expectedRole } = req.body || {};
   if (!identifier || !password) {
     res.status(400).json({ error: 'Email/mobile and password are required' });
@@ -448,9 +471,7 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   const clean = String(identifier).trim();
-  const user = db
-    .prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`)
-    .get(clean, clean) as
+  const user = await queryOne(`SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`, [clean, clean]) as
     | {
         id: number;
         role: 'patient' | 'doctor' | 'admin';
@@ -472,7 +493,7 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (user.role === 'patient') {
-    const p = db.prepare(`SELECT * FROM patients WHERE user_id = ?`).get(user.id) as Record<string, unknown>;
+    const p = await queryOne(`SELECT * FROM patients WHERE user_id = ?`, [user.id]) as Record<string, unknown>;
     const token = signToken({
       userId: user.id,
       role: 'patient',
@@ -500,13 +521,9 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (user.role === 'doctor') {
-    const d = db
-      .prepare(
-        `SELECT d.*, s.name AS speciality
+    const d = await queryOne(`SELECT d.*, s.name AS speciality
          FROM doctors d JOIN specialities s ON s.id = d.speciality_id
-         WHERE d.user_id = ?`
-      )
-      .get(user.id) as Record<string, unknown>;
+         WHERE d.user_id = ?`, [user.id]) as Record<string, unknown>;
     const token = signToken({
       userId: user.id,
       role: 'doctor',
@@ -543,46 +560,36 @@ app.post('/api/auth/login', (req, res) => {
   res.status(400).json({ error: 'Use the admin verification login endpoint for admin access' });
 });
 
-app.get('/api/auth/me', requireAuth(), (req: AuthenticatedRequest, res) => {
+app.get('/api/auth/me', requireAuth(), async (req: AuthenticatedRequest, res) => {
   const u = req.user!;
   if (u.role === 'patient') {
-    const row = db
-      .prepare(
-        `SELECT u.id AS userId, p.id AS patientId, u.role, u.full_name AS fullName, u.email, u.mobile,
+    const row = await queryOne(`SELECT u.id AS userId, p.id AS patientId, u.role, u.full_name AS fullName, u.email, u.mobile,
                 p.age, p.address, p.city, p.pincode
-         FROM users u JOIN patients p ON p.user_id = u.id WHERE u.id = ?`
-      )
-      .get(u.userId);
+         FROM users u JOIN patients p ON p.user_id = u.id WHERE u.id = ?`, [u.userId]);
     res.json({ user: row });
     return;
   }
   if (u.role === 'doctor') {
-    const row = db
-      .prepare(
-        `SELECT u.id AS userId, d.id AS doctorId, u.role, u.full_name AS fullName, u.email, u.mobile,
+    const row = await queryOne(`SELECT u.id AS userId, d.id AS doctorId, u.role, u.full_name AS fullName, u.email, u.mobile,
                 d.age, d.degree, s.name AS speciality, d.experience_years AS experienceYears,
                 d.working_hospital_name AS workingHospitalName, d.city, d.profile_photo_url AS profilePhotoUrl,
                 d.consultation_fee AS consultationFee, d.rating, d.approval_status AS approvalStatus,
                 d.rejection_reason AS rejectionReason
-         FROM users u JOIN doctors d ON d.user_id = u.id JOIN specialities s ON s.id = d.speciality_id WHERE u.id = ?`
-      )
-      .get(u.userId);
+         FROM users u JOIN doctors d ON d.user_id = u.id JOIN specialities s ON s.id = d.speciality_id WHERE u.id = ?`, [u.userId]);
     res.json({ user: row });
     return;
   }
   res.json({ user: u });
 });
 
-app.post('/api/auth/forgot-password', (req, res) => {
+app.post('/api/auth/forgot-password', async (req, res) => {
   const { identifier } = req.body || {};
   if (!identifier) {
     res.status(400).json({ error: 'Please enter your registered email or mobile number' });
     return;
   }
   const clean = String(identifier).trim();
-  const user = db
-    .prepare(`SELECT id, full_name, email, mobile FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`)
-    .get(clean, clean) as { id: number; full_name: string; email: string | null; mobile: string } | undefined;
+  const user = await queryOne(`SELECT id, full_name, email, mobile FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`, [clean, clean]) as { id: number; full_name: string; email: string | null; mobile: string } | undefined;
 
   if (!user) {
     res.status(404).json({ error: 'No account found with that email or mobile number' });
@@ -590,13 +597,9 @@ app.post('/api/auth/forgot-password', (req, res) => {
   }
 
   const otpCode = String(crypto.randomInt(100000, 999999));
-  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
 
-  db.prepare(`INSERT INTO otp_tokens (identifier, otp_code, expires_at) VALUES (?, ?, ?)`).run(
-    clean,
-    otpCode,
-    expiresAt
-  );
+  await execute(`INSERT INTO otp_tokens (identifier, otp_code, expires_at) VALUES (?, ?, ?)`, [clean, otpCode, expiresAt]);
 
   res.json({
     message: `A 6-digit OTP has been sent to ${clean}.`,
@@ -605,7 +608,7 @@ app.post('/api/auth/forgot-password', (req, res) => {
   });
 });
 
-app.post('/api/auth/reset-password', (req, res) => {
+app.post('/api/auth/reset-password', async (req, res) => {
   const { identifier, otpCode, newPassword } = req.body || {};
   if (!identifier || !otpCode || !newPassword) {
     res.status(400).json({ error: 'Identifier, OTP code, and new password are required' });
@@ -617,28 +620,22 @@ app.post('/api/auth/reset-password', (req, res) => {
   }
 
   const clean = String(identifier).trim();
-  const tokenRow = db
-    .prepare(
-      `SELECT * FROM otp_tokens WHERE identifier = ? AND otp_code = ? AND used = 0 ORDER BY id DESC LIMIT 1`
-    )
-    .get(clean, String(otpCode).trim()) as { id: number; expires_at: string } | undefined;
+  const tokenRow = await queryOne(`SELECT * FROM otp_tokens WHERE identifier = ? AND otp_code = ? AND used = 0 ORDER BY id DESC LIMIT 1`, [clean, String(otpCode).trim()]) as { id: number; expires_at: string } | undefined;
 
   if (!tokenRow || new Date(tokenRow.expires_at).getTime() < Date.now()) {
     res.status(400).json({ error: 'Invalid or expired OTP code' });
     return;
   }
 
-  const user = db
-    .prepare(`SELECT id FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`)
-    .get(clean, clean) as { id: number } | undefined;
+  const user = await queryOne(`SELECT id FROM users WHERE LOWER(email) = LOWER(?) OR mobile = ?`, [clean, clean]) as { id: number } | undefined;
 
   if (!user) {
     res.status(404).json({ error: 'Account not found' });
     return;
   }
 
-  db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(String(newPassword)), user.id);
-  db.prepare(`UPDATE otp_tokens SET used = 1 WHERE id = ?`).run(tokenRow.id);
+  await execute(`UPDATE users SET password_hash = ? WHERE id = ?`, [hashPassword(String(newPassword)), user.id]);
+  await execute(`UPDATE otp_tokens SET used = 1 WHERE id = ?`, [tokenRow.id]);
 
   res.json({ message: 'Password updated successfully. You can now log in with your new password.' });
 });
@@ -687,28 +684,26 @@ app.post('/api/ml/recommend-hospitals', async (req, res) => {
     return;
   }
 
-  const rows = db
-    .prepare(
-      `
+  const rows = await queryRows(`
       SELECT h.*,
         (SELECT image_url FROM hospital_images hi WHERE hi.hospital_id = h.id AND hi.is_primary = 1 LIMIT 1) AS primary_image,
         (SELECT COUNT(*) FROM availability_slots av WHERE av.hospital_id = h.id AND av.is_available = 1) AS available_slots_count
       FROM hospitals h
-    `
-    )
-    .all() as Array<Record<string, unknown>>;
+    `, []) as Array<Record<string, unknown>>;
 
-  const candidates: HospitalCandidate[] = rows.map((h) => {
+  const departmentRows = await queryRows(`SELECT hd.hospital_id, s.name FROM hospital_departments hd JOIN specialities s ON s.id = hd.speciality_id ORDER BY s.name`, []);
+  const departmentsByHospital = new Map<number, string[]>();
+  for (const row of departmentRows) {
+    const key = Number(row.hospital_id);
+    departmentsByHospital.set(key, [...(departmentsByHospital.get(key) || []), String(row.name)]);
+  }
+  const candidates: HospitalCandidate[] = await Promise.all(rows.map(async (h) => {
     let matchingDoctorsCount = 0;
     if (speciality) {
-      const cRow = db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM doctor_hospital dh
+      const cRow = await queryOne(`SELECT COUNT(*) AS cnt FROM doctor_hospital dh
            JOIN doctors d ON d.id = dh.doctor_id
            JOIN specialities s ON s.id = d.speciality_id
-           WHERE dh.hospital_id = ? AND d.approval_status = 'Approved' AND LOWER(s.name) LIKE LOWER(?)`
-        )
-        .get(Number(h.id), `%${String(speciality).trim()}%`) as { cnt: number };
+           WHERE dh.hospital_id = ? AND d.approval_status = 'Approved' AND LOWER(s.name) LIKE LOWER(?)`, [Number(h.id), `%${String(speciality).trim()}%`]) as { cnt: number };
       matchingDoctorsCount = cRow.cnt;
     }
 
@@ -722,11 +717,11 @@ app.post('/api/ml/recommend-hospitals', async (req, res) => {
       latitude: Number(h.latitude),
       longitude: Number(h.longitude),
       image_url: String(h.primary_image || '/src/assets/images/hospital_campus_exterior_1795280566618.jpg'),
-      departments: JSON.parse(String(h.departments_json || '[]')),
+      departments: departmentsByHospital.get(Number(h.id)) || [],
       availableSlotsCount: Number(h.available_slots_count || 0),
       matchingDoctorsCount,
     };
-  });
+  }));
 
   const ranked = rankHospitals(candidates, String(targetCity).trim(), String(speciality || '').trim());
   const isRelocated =
@@ -743,11 +738,9 @@ app.post('/api/ml/recommend-hospitals', async (req, res) => {
 // PATIENT PORTAL ROUTES
 // ==========================================
 
-app.get('/api/patient/appointments', requireAuth(['patient']), (req: AuthenticatedRequest, res) => {
+app.get('/api/patient/appointments', requireAuth(['patient']), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
-  const appointments = db
-    .prepare(
-      `
+  const appointments = await queryRows(`
       SELECT a.*, u.full_name AS doctor_name, d.degree AS doctor_degree,
              s.name AS speciality, d.profile_photo_url AS doctor_photo,
              d.consultation_fee, h.name AS hospital_name, h.address AS hospital_address,
@@ -760,13 +753,9 @@ app.get('/api/patient/appointments', requireAuth(['patient']), (req: Authenticat
       JOIN hospitals h ON h.id = a.hospital_id
       WHERE a.patient_id = ?
       ORDER BY a.appointment_date DESC, a.id DESC
-    `
-    )
-    .all(patientId);
+    `, [patientId]);
 
-  const prescriptions = db
-    .prepare(
-      `
+  const prescriptions = await queryRows(`
       SELECT p.*, u.full_name AS doctor_name, s.name AS speciality
       FROM prescriptions p
       JOIN doctors d ON d.id = p.doctor_id
@@ -774,25 +763,19 @@ app.get('/api/patient/appointments', requireAuth(['patient']), (req: Authenticat
       JOIN specialities s ON s.id = d.speciality_id
       WHERE p.patient_id = ?
       ORDER BY p.created_at DESC
-    `
-    )
-    .all(patientId);
+    `, [patientId]);
 
-  const reminders = db
-    .prepare(
-      `
+  const reminders = await queryRows(`
       SELECT rl.* FROM reminder_logs rl
       JOIN appointments a ON a.id = rl.appointment_id
       WHERE a.patient_id = ?
       ORDER BY rl.sent_at DESC LIMIT 10
-    `
-    )
-    .all(patientId);
+    `, [patientId]);
 
   res.json({ appointments, prescriptions, reminders });
 });
 
-app.post('/api/patient/appointments', requireAuth(['patient']), (req: AuthenticatedRequest, res) => {
+app.post('/api/patient/appointments', requireAuth(['patient']), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
   const { doctorId, hospitalId, appointmentDate, slotTime, visitType, selectedCity, notes } = req.body || {};
 
@@ -801,86 +784,53 @@ app.post('/api/patient/appointments', requireAuth(['patient']), (req: Authentica
     return;
   }
 
-  const doc = db
-    .prepare(`SELECT id, approval_status FROM doctors WHERE id = ?`)
-    .get(Number(doctorId)) as { id: number; approval_status: string } | undefined;
+  const doc = await queryOne(`SELECT id, approval_status FROM doctors WHERE id = ?`, [Number(doctorId)]) as { id: number; approval_status: string } | undefined;
   if (!doc || doc.approval_status !== 'Approved') {
     res.status(400).json({ error: 'Selected doctor is not verified for appointments yet' });
     return;
   }
 
-  // Trigger-equivalent check against double booking
-  const conflict = db
-    .prepare(
-      `SELECT id FROM appointments
-       WHERE doctor_id = ? AND appointment_date = ? AND slot_time = ? AND status IN ('Pending', 'Confirmed', 'Completed')`
-    )
-    .get(Number(doctorId), String(appointmentDate), String(slotTime));
-  if (conflict) {
-    res.status(409).json({ error: 'This time slot is already booked. Please choose another slot.' });
-    return;
-  }
-
+  const connection = await pool.getConnection();
   try {
-    db.exec('BEGIN IMMEDIATE');
-    const slotRow = db
-      .prepare(
-        `SELECT id FROM availability_slots
-         WHERE doctor_id = ? AND hospital_id = ? AND slot_date = ? AND slot_time = ? AND is_available = 1`
-      )
-      .get(Number(doctorId), Number(hospitalId), String(appointmentDate), String(slotTime)) as
-      | { id: number }
-      | undefined;
-
-    const aRes = db
-      .prepare(
-        `INSERT INTO appointments (patient_id, doctor_id, hospital_id, slot_id, appointment_date, slot_time, visit_type, selected_city, notes, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')`
-      )
-      .run(
-        patientId,
-        Number(doctorId),
-        Number(hospitalId),
-        slotRow ? slotRow.id : null,
-        String(appointmentDate),
-        String(slotTime),
-        String(visitType),
-        String(selectedCity),
-        notes ? String(notes).trim() : null
-      );
-
-    if (slotRow) {
-      db.prepare(`UPDATE availability_slots SET is_available = 0 WHERE id = ?`).run(slotRow.id);
+    await connection.beginTransaction();
+    const [slotRows] = await connection.execute<RowDataPacket[]>(`SELECT id, is_available FROM availability_slots
+         WHERE doctor_id = ? AND hospital_id = ? AND slot_date = ? AND slot_time = ? FOR UPDATE`, [Number(doctorId), Number(hospitalId), String(appointmentDate), String(slotTime)]);
+    const slotRow = slotRows[0] as { id: number; is_available: number } | undefined;
+    const conflict = await queryOne(`SELECT id FROM appointments
+       WHERE doctor_id = ? AND appointment_date = ? AND slot_time = ? AND status IN ('Pending', 'Confirmed', 'Completed')`, [Number(doctorId), String(appointmentDate), String(slotTime)]);
+    if (conflict || !slotRow || !slotRow.is_available) {
+      await connection.rollback();
+      res.status(409).json({ error: 'This time slot is already booked. Please choose another slot.' });
+      return;
     }
-    db.exec('COMMIT');
-
-    res.status(201).json({
-      appointmentId: Number(aRes.lastInsertRowid),
-      message: 'Appointment booked successfully.',
-    });
+    const [aRes] = await connection.execute<ResultSetHeader>(`INSERT INTO appointments (patient_id, doctor_id, hospital_id, slot_id, appointment_date, slot_time, visit_type, selected_city, notes, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')`, [patientId, Number(doctorId), Number(hospitalId), slotRow.id, String(appointmentDate), String(slotTime), String(visitType), String(selectedCity), notes ? String(notes).trim() : null]);
+    await connection.execute(`UPDATE availability_slots SET is_available = 0 WHERE id = ?`, [slotRow.id]);
+    await connection.commit();
+    res.status(201).json({ appointmentId: Number(aRes.insertId), message: 'Appointment booked successfully.' });
   } catch (err) {
-    db.exec('ROLLBACK');
+    await connection.rollback();
     res.status(409).json({ error: 'Slot conflict detected. Please pick another available time.' });
+  } finally {
+    connection.release();
   }
 });
 
-app.patch('/api/patient/appointments/:id', requireAuth(['patient']), (req: AuthenticatedRequest, res) => {
+app.patch('/api/patient/appointments/:id', requireAuth(['patient']), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
   const apptId = Number(req.params.id);
   const { action, appointmentDate, slotTime } = req.body || {};
 
-  const appt = db
-    .prepare(`SELECT * FROM appointments WHERE id = ? AND patient_id = ?`)
-    .get(apptId, patientId) as Record<string, unknown> | undefined;
+  const appt = await queryOne(`SELECT * FROM appointments WHERE id = ? AND patient_id = ?`, [apptId, patientId]) as Record<string, unknown> | undefined;
   if (!appt) {
     res.status(404).json({ error: 'Appointment not found' });
     return;
   }
 
   if (action === 'cancel') {
-    db.prepare(`UPDATE appointments SET status = 'Cancelled', updated_at = datetime('now') WHERE id = ?`).run(apptId);
+    await execute(`UPDATE appointments SET status = 'Cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [apptId]);
     if (appt.slot_id) {
-      db.prepare(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`).run(Number(appt.slot_id));
+      await execute(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`, [Number(appt.slot_id)]);
     }
     res.json({ message: 'Appointment cancelled and slot released.' });
     return;
@@ -891,37 +841,27 @@ app.patch('/api/patient/appointments/:id', requireAuth(['patient']), (req: Authe
       res.status(400).json({ error: 'New date and time slot are required to reschedule' });
       return;
     }
-    const conflict = db
-      .prepare(
-        `SELECT id FROM appointments
-         WHERE doctor_id = ? AND appointment_date = ? AND slot_time = ? AND status IN ('Pending', 'Confirmed') AND id != ?`
-      )
-      .get(Number(appt.doctor_id), String(appointmentDate), String(slotTime), apptId);
+    const conflict = await queryOne(`SELECT id FROM appointments
+         WHERE doctor_id = ? AND appointment_date = ? AND slot_time = ? AND status IN ('Pending', 'Confirmed') AND id != ?`, [Number(appt.doctor_id), String(appointmentDate), String(slotTime), apptId]);
     if (conflict) {
       res.status(409).json({ error: 'Requested slot is already booked' });
       return;
     }
 
     if (appt.slot_id) {
-      db.prepare(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`).run(Number(appt.slot_id));
+      await execute(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`, [Number(appt.slot_id)]);
     }
 
-    const newSlot = db
-      .prepare(
-        `SELECT id FROM availability_slots
-         WHERE doctor_id = ? AND slot_date = ? AND slot_time = ? AND is_available = 1`
-      )
-      .get(Number(appt.doctor_id), String(appointmentDate), String(slotTime)) as { id: number } | undefined;
+    const newSlot = await queryOne(`SELECT id FROM availability_slots
+         WHERE doctor_id = ? AND slot_date = ? AND slot_time = ? AND is_available = 1`, [Number(appt.doctor_id), String(appointmentDate), String(slotTime)]) as { id: number } | undefined;
 
     if (newSlot) {
-      db.prepare(`UPDATE availability_slots SET is_available = 0 WHERE id = ?`).run(newSlot.id);
+      await execute(`UPDATE availability_slots SET is_available = 0 WHERE id = ?`, [newSlot.id]);
     }
 
-    db.prepare(
-      `UPDATE appointments
-       SET appointment_date = ?, slot_time = ?, slot_id = ?, status = 'Pending', updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(String(appointmentDate), String(slotTime), newSlot ? newSlot.id : null, apptId);
+    await execute(`UPDATE appointments
+       SET appointment_date = ?, slot_time = ?, slot_id = ?, status = 'Pending', updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`, [String(appointmentDate), String(slotTime), newSlot ? newSlot.id : null, apptId]);
 
     res.json({ message: 'Appointment rescheduled successfully.' });
     return;
@@ -930,7 +870,7 @@ app.patch('/api/patient/appointments/:id', requireAuth(['patient']), (req: Authe
   res.status(400).json({ error: 'Unsupported action' });
 });
 
-app.post('/api/patient/reviews', requireAuth(['patient']), (req: AuthenticatedRequest, res) => {
+app.post('/api/patient/reviews', requireAuth(['patient']), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
   const { appointmentId, rating, comment } = req.body || {};
   const numRating = Number(rating);
@@ -938,40 +878,29 @@ app.post('/api/patient/reviews', requireAuth(['patient']), (req: AuthenticatedRe
     res.status(400).json({ error: 'Valid appointment and rating (1-5) are required' });
     return;
   }
-  const appt = db
-    .prepare(`SELECT id, doctor_id FROM appointments WHERE id = ? AND patient_id = ?`)
-    .get(Number(appointmentId), patientId) as { id: number; doctor_id: number } | undefined;
+  const appt = await queryOne(`SELECT id, doctor_id FROM appointments WHERE id = ? AND patient_id = ?`, [Number(appointmentId), patientId]) as { id: number; doctor_id: number } | undefined;
   if (!appt) {
     res.status(404).json({ error: 'Appointment not found' });
     return;
   }
 
-  db.prepare(
-    `INSERT OR REPLACE INTO reviews (appointment_id, patient_id, doctor_id, rating, comment) VALUES (?, ?, ?, ?, ?)`
-  ).run(appt.id, patientId, appt.doctor_id, numRating, String(comment || '').trim());
+  await execute(`INSERT INTO reviews (appointment_id, patient_id, doctor_id, rating, comment) VALUES (?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE rating = VALUES(rating), comment = VALUES(comment)`, [appt.id, patientId, appt.doctor_id, numRating, String(comment || '').trim()]);
 
   // Trigger equivalent: recalculate doctor rating
-  const avgRow = db
-    .prepare(`SELECT AVG(rating) AS avg_r, COUNT(*) AS cnt FROM reviews WHERE doctor_id = ?`)
-    .get(appt.doctor_id) as { avg_r: number; cnt: number };
-  db.prepare(`UPDATE doctors SET rating = ?, total_reviews = ? WHERE id = ?`).run(
-    Number(avgRow.avg_r.toFixed(1)),
-    avgRow.cnt,
-    appt.doctor_id
-  );
+  const avgRow = await queryOne(`SELECT AVG(rating) AS avg_r, COUNT(*) AS cnt FROM reviews WHERE doctor_id = ?`, [appt.doctor_id]) as { avg_r: number; cnt: number };
+  await execute(`UPDATE doctors SET rating = ?, total_reviews = ? WHERE id = ?`, [Number(avgRow.avg_r.toFixed(1)), avgRow.cnt, appt.doctor_id]);
 
   res.status(201).json({ message: 'Review submitted and doctor rating updated.' });
 });
 
-app.get('/api/reports', requireAuth(['patient']), (req: AuthenticatedRequest, res) => {
+app.get('/api/reports', requireAuth(['patient']), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
-  const reports = db
-    .prepare(`SELECT * FROM reports WHERE patient_id = ? ORDER BY uploaded_at DESC`)
-    .all(patientId);
+  const reports = await queryRows(`SELECT * FROM reports WHERE patient_id = ? ORDER BY uploaded_at DESC`, [patientId]);
   res.json({ reports });
 });
 
-app.post('/api/reports', requireAuth(['patient']), upload.single('reportFile'), (req: AuthenticatedRequest, res) => {
+app.post('/api/reports', requireAuth(['patient']), upload.single('reportFile'), async (req: AuthenticatedRequest, res) => {
   const patientId = req.user!.profileId!;
   const { title, reportType, appointmentId } = req.body || {};
   if (!req.file || !title) {
@@ -979,20 +908,9 @@ app.post('/api/reports', requireAuth(['patient']), upload.single('reportFile'), 
     return;
   }
   const fileUrl = `/api/uploads/${req.file.filename}`;
-  const rRes = db
-    .prepare(
-      `INSERT INTO reports (patient_id, appointment_id, title, report_type, file_url, file_name) VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      patientId,
-      appointmentId ? Number(appointmentId) : null,
-      String(title).trim(),
-      String(reportType || 'Diagnosis Report').trim(),
-      fileUrl,
-      req.file.originalname
-    );
+  const rRes = await execute(`INSERT INTO reports (patient_id, appointment_id, title, report_type, file_url, file_name) VALUES (?, ?, ?, ?, ?, ?)`, [patientId, appointmentId ? Number(appointmentId) : null, String(title).trim(), String(reportType || 'Diagnosis Report').trim(), fileUrl, req.file.originalname]);
   res.status(201).json({
-    id: Number(rRes.lastInsertRowid),
+    id: Number(rRes.insertId),
     fileUrl,
     message: 'Diagnosis report uploaded successfully.',
   });
@@ -1002,19 +920,13 @@ app.post('/api/reports', requireAuth(['patient']), upload.single('reportFile'), 
 // DOCTOR PORTAL ROUTES
 // ==========================================
 
-app.get('/api/doctor/dashboard', requireAuth(['doctor']), (req: AuthenticatedRequest, res) => {
+app.get('/api/doctor/dashboard', requireAuth(['doctor']), async (req: AuthenticatedRequest, res) => {
   const doctorId = req.user!.profileId!;
-  const docInfo = db
-    .prepare(
-      `SELECT d.*, u.full_name, u.email, u.mobile, s.name AS speciality
+  const docInfo = await queryOne(`SELECT d.*, u.full_name, u.email, u.mobile, s.name AS speciality
        FROM doctors d JOIN users u ON u.id = d.user_id JOIN specialities s ON s.id = d.speciality_id
-       WHERE d.id = ?`
-    )
-    .get(doctorId);
+       WHERE d.id = ?`, [doctorId]);
 
-  const appointments = db
-    .prepare(
-      `
+  const appointments = await queryRows(`
       SELECT a.*, u.full_name AS patient_name, u.mobile AS patient_mobile,
              p.age AS patient_age, p.city AS patient_city, p.address AS patient_address,
              h.name AS hospital_name
@@ -1024,38 +936,26 @@ app.get('/api/doctor/dashboard', requireAuth(['doctor']), (req: AuthenticatedReq
       JOIN hospitals h ON h.id = a.hospital_id
       WHERE a.doctor_id = ?
       ORDER BY a.appointment_date ASC, a.slot_time ASC
-    `
-    )
-    .all(doctorId) as Array<Record<string, unknown>>;
+    `, [doctorId]) as Array<Record<string, unknown>>;
 
   const patientIds = Array.from(new Set(appointments.map((a) => Number(a.patient_id))));
   let patientReports: unknown[] = [];
   if (patientIds.length > 0) {
     const placeholders = patientIds.map(() => '?').join(',');
-    patientReports = db
-      .prepare(`SELECT * FROM reports WHERE patient_id IN (${placeholders}) ORDER BY uploaded_at DESC`)
-      .all(...patientIds);
+    patientReports = await queryRows(`SELECT * FROM reports WHERE patient_id IN (${placeholders}) ORDER BY uploaded_at DESC`, [...patientIds]);
   }
 
-  const slots = db
-    .prepare(
-      `SELECT av.*, h.name AS hospital_name
+  const slots = await queryRows(`SELECT av.*, h.name AS hospital_name
        FROM availability_slots av JOIN hospitals h ON h.id = av.hospital_id
        WHERE av.doctor_id = ?
-       ORDER BY av.slot_date ASC, av.slot_time ASC`
-    )
-    .all(doctorId);
+       ORDER BY av.slot_date ASC, av.slot_time ASC`, [doctorId]);
 
-  const prescriptions = db
-    .prepare(
-      `SELECT pr.*, u.full_name AS patient_name
+  const prescriptions = await queryRows(`SELECT pr.*, u.full_name AS patient_name
        FROM prescriptions pr
        JOIN patients p ON p.id = pr.patient_id
        JOIN users u ON u.id = p.user_id
        WHERE pr.doctor_id = ?
-       ORDER BY pr.created_at DESC`
-    )
-    .all(doctorId);
+       ORDER BY pr.created_at DESC`, [doctorId]);
 
   res.json({
     doctor: docInfo,
@@ -1066,7 +966,7 @@ app.get('/api/doctor/dashboard', requireAuth(['doctor']), (req: AuthenticatedReq
   });
 });
 
-app.patch('/api/doctor/appointments/:id/status', requireAuth(['doctor']), (req: AuthenticatedRequest, res) => {
+app.patch('/api/doctor/appointments/:id/status', requireAuth(['doctor']), async (req: AuthenticatedRequest, res) => {
   const doctorId = req.user!.profileId!;
   const apptId = Number(req.params.id);
   const { status } = req.body || {};
@@ -1075,7 +975,7 @@ app.patch('/api/doctor/appointments/:id/status', requireAuth(['doctor']), (req: 
     return;
   }
 
-  const doc = db.prepare(`SELECT approval_status FROM doctors WHERE id = ?`).get(doctorId) as {
+  const doc = await queryOne(`SELECT approval_status FROM doctors WHERE id = ?`, [doctorId]) as {
     approval_status: string;
   };
   if (doc.approval_status !== 'Approved') {
@@ -1083,22 +983,20 @@ app.patch('/api/doctor/appointments/:id/status', requireAuth(['doctor']), (req: 
     return;
   }
 
-  const appt = db
-    .prepare(`SELECT * FROM appointments WHERE id = ? AND doctor_id = ?`)
-    .get(apptId, doctorId) as Record<string, unknown> | undefined;
+  const appt = await queryOne(`SELECT * FROM appointments WHERE id = ? AND doctor_id = ?`, [apptId, doctorId]) as Record<string, unknown> | undefined;
   if (!appt) {
     res.status(404).json({ error: 'Appointment not found' });
     return;
   }
 
-  db.prepare(`UPDATE appointments SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(String(status), apptId);
+  await execute(`UPDATE appointments SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [String(status), apptId]);
   if (status === 'Rejected' && appt.slot_id) {
-    db.prepare(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`).run(Number(appt.slot_id));
+    await execute(`UPDATE availability_slots SET is_available = 1 WHERE id = ?`, [Number(appt.slot_id)]);
   }
   res.json({ message: `Appointment marked as ${status}.` });
 });
 
-app.post('/api/doctor/slots', requireAuth(['doctor']), (req: AuthenticatedRequest, res) => {
+app.post('/api/doctor/slots', requireAuth(['doctor']), async (req: AuthenticatedRequest, res) => {
   const doctorId = req.user!.profileId!;
   const { slotDate, slotTime, hospitalId } = req.body || {};
   if (!slotDate || !slotTime) {
@@ -1106,7 +1004,7 @@ app.post('/api/doctor/slots', requireAuth(['doctor']), (req: AuthenticatedReques
     return;
   }
 
-  const doc = db.prepare(`SELECT approval_status, city FROM doctors WHERE id = ?`).get(doctorId) as {
+  const doc = await queryOne(`SELECT approval_status, city FROM doctors WHERE id = ?`, [doctorId]) as {
     approval_status: string;
     city: string;
   };
@@ -1117,23 +1015,19 @@ app.post('/api/doctor/slots', requireAuth(['doctor']), (req: AuthenticatedReques
 
   let targetHospId = hospitalId ? Number(hospitalId) : 0;
   if (!targetHospId) {
-    const link = db
-      .prepare(`SELECT hospital_id FROM doctor_hospital WHERE doctor_id = ? LIMIT 1`)
-      .get(doctorId) as { hospital_id: number } | undefined;
+    const link = await queryOne(`SELECT hospital_id FROM doctor_hospital WHERE doctor_id = ? LIMIT 1`, [doctorId]) as { hospital_id: number } | undefined;
     targetHospId = link
       ? link.hospital_id
-      : Number((db.prepare(`SELECT id FROM hospitals LIMIT 1`).get() as { id: number }).id);
+      : Number((await queryOne(`SELECT id FROM hospitals LIMIT 1`, []) as { id: number }).id);
   }
 
-  db.prepare(
-    `INSERT OR IGNORE INTO availability_slots (doctor_id, hospital_id, slot_date, slot_time, is_available)
-     VALUES (?, ?, ?, ?, 1)`
-  ).run(doctorId, targetHospId, String(slotDate), String(slotTime));
+  await execute(`INSERT IGNORE INTO availability_slots (doctor_id, hospital_id, slot_date, slot_time, is_available)
+     VALUES (?, ?, ?, ?, 1)`, [doctorId, targetHospId, String(slotDate), String(slotTime)]);
 
   res.status(201).json({ message: 'Availability slot published.' });
 });
 
-app.post('/api/doctor/prescriptions', requireAuth(['doctor']), (req: AuthenticatedRequest, res) => {
+app.post('/api/doctor/prescriptions', requireAuth(['doctor']), async (req: AuthenticatedRequest, res) => {
   const doctorId = req.user!.profileId!;
   const { appointmentId, diagnosis, medications, advice } = req.body || {};
   if (!appointmentId || !diagnosis || !medications) {
@@ -1141,20 +1035,16 @@ app.post('/api/doctor/prescriptions', requireAuth(['doctor']), (req: Authenticat
     return;
   }
 
-  const appt = db
-    .prepare(`SELECT id, patient_id FROM appointments WHERE id = ? AND doctor_id = ?`)
-    .get(Number(appointmentId), doctorId) as { id: number; patient_id: number } | undefined;
+  const appt = await queryOne(`SELECT id, patient_id FROM appointments WHERE id = ? AND doctor_id = ?`, [Number(appointmentId), doctorId]) as { id: number; patient_id: number } | undefined;
   if (!appt) {
     res.status(404).json({ error: 'Appointment not found' });
     return;
   }
 
-  db.prepare(
-    `INSERT INTO prescriptions (appointment_id, doctor_id, patient_id, diagnosis, medications, advice)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(appt.id, doctorId, appt.patient_id, String(diagnosis).trim(), String(medications).trim(), String(advice || '').trim());
+  await execute(`INSERT INTO prescriptions (appointment_id, doctor_id, patient_id, diagnosis, medications, advice)
+     VALUES (?, ?, ?, ?, ?, ?)`, [appt.id, doctorId, appt.patient_id, String(diagnosis).trim(), String(medications).trim(), String(advice || '').trim()]);
 
-  db.prepare(`UPDATE appointments SET status = 'Completed', updated_at = datetime('now') WHERE id = ?`).run(appt.id);
+  await execute(`UPDATE appointments SET status = 'Completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [appt.id]);
   res.status(201).json({ message: 'Prescription saved and appointment completed.' });
 });
 
@@ -1162,12 +1052,10 @@ app.post('/api/doctor/prescriptions', requireAuth(['doctor']), (req: Authenticat
 // CHAT MESSAGES FOR CONFIRMED APPOINTMENTS
 // ==========================================
 
-app.get('/api/appointments/:id/messages', requireAuth(['patient', 'doctor']), (req: AuthenticatedRequest, res) => {
+app.get('/api/appointments/:id/messages', requireAuth(['patient', 'doctor']), async (req: AuthenticatedRequest, res) => {
   const apptId = Number(req.params.id);
   const u = req.user!;
-  const appt = db
-    .prepare(`SELECT patient_id, doctor_id, status FROM appointments WHERE id = ?`)
-    .get(apptId) as { patient_id: number; doctor_id: number; status: string } | undefined;
+  const appt = await queryOne(`SELECT patient_id, doctor_id, status FROM appointments WHERE id = ?`, [apptId]) as { patient_id: number; doctor_id: number; status: string } | undefined;
 
   if (!appt) {
     res.status(404).json({ error: 'Appointment not found' });
@@ -1181,9 +1069,7 @@ app.get('/api/appointments/:id/messages', requireAuth(['patient', 'doctor']), (r
     return;
   }
 
-  const messages = db
-    .prepare(`SELECT * FROM chat_messages WHERE appointment_id = ? ORDER BY id ASC`)
-    .all(apptId);
+  const messages = await queryRows(`SELECT cm.*, u.full_name AS sender_name FROM chat_messages cm JOIN users u ON u.id = cm.sender_user_id WHERE cm.appointment_id = ? ORDER BY cm.id ASC`, [apptId]);
   res.json({ messages });
 });
 
@@ -1191,22 +1077,22 @@ app.get('/api/appointments/:id/messages', requireAuth(['patient', 'doctor']), (r
 // ADMIN APPROVAL PORTAL (SECURE CLAIM OR ENV)
 // ==========================================
 
-app.get('/api/admin/status', (_req, res) => {
+app.get('/api/admin/status', async (_req, res) => {
   const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
-  const adminCount = (db.prepare(`SELECT COUNT(*) AS c FROM admin_users`).get() as { c: number }).c;
+  const adminCount = (await queryOne(`SELECT COUNT(*) AS c FROM admin_users`, []) as { c: number }).c;
   res.json({
     isConfigured: envConfigured || adminCount > 0,
     mode: envConfigured ? 'env' : adminCount > 0 ? 'claimed' : 'unclaimed',
   });
 });
 
-app.post('/api/admin/claim', (req, res) => {
+app.post('/api/admin/claim', async (req, res) => {
   const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
   if (envConfigured) {
     res.status(403).json({ error: 'Admin passcode is already managed via environment configuration' });
     return;
   }
-  const adminCount = (db.prepare(`SELECT COUNT(*) AS c FROM admin_users`).get() as { c: number }).c;
+  const adminCount = (await queryOne(`SELECT COUNT(*) AS c FROM admin_users`, []) as { c: number }).c;
   if (adminCount > 0) {
     res.status(403).json({ error: 'Admin access has already been claimed' });
     return;
@@ -1217,9 +1103,7 @@ app.post('/api/admin/claim', (req, res) => {
     return;
   }
 
-  db.prepare(`INSERT INTO admin_users (username, password_hash) VALUES ('admin', ?)`).run(
-    hashPassword(String(passcode))
-  );
+  await execute(`INSERT INTO admin_users (username, password_hash) VALUES ('admin', ?)`, [hashPassword(String(passcode))]);
   const token = signToken({
     userId: 0,
     role: 'admin',
@@ -1230,7 +1114,7 @@ app.post('/api/admin/claim', (req, res) => {
   res.status(201).json({ token, message: 'Admin workspace claimed successfully.' });
 });
 
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', async (req, res) => {
   const { passcode } = req.body || {};
   if (!passcode) {
     res.status(400).json({ error: 'Admin passcode is required' });
@@ -1246,7 +1130,7 @@ app.post('/api/admin/login', (req, res) => {
       return;
     }
   } else {
-    const adminRow = db.prepare(`SELECT password_hash FROM admin_users WHERE username = 'admin'`).get() as
+    const adminRow = await queryOne(`SELECT password_hash FROM admin_users WHERE username = 'admin'`, []) as
       | { password_hash: string }
       | undefined;
     if (!adminRow || !verifyPassword(String(passcode), adminRow.password_hash)) {
@@ -1265,10 +1149,8 @@ app.post('/api/admin/login', (req, res) => {
   res.json({ token });
 });
 
-app.get('/api/admin/doctors', requireAuth(['admin']), (_req, res) => {
-  const doctors = db
-    .prepare(
-      `
+app.get('/api/admin/doctors', requireAuth(['admin']), async (_req, res) => {
+  const doctors = await queryRows(`
       SELECT d.*, u.full_name, u.email, u.mobile, s.name AS speciality,
              dd.document_type, dd.file_url AS proof_url, dd.file_name AS proof_name
       FROM doctors d
@@ -1276,13 +1158,11 @@ app.get('/api/admin/doctors', requireAuth(['admin']), (_req, res) => {
       JOIN specialities s ON s.id = d.speciality_id
       LEFT JOIN doctor_documents dd ON dd.doctor_id = d.id
       ORDER BY CASE d.approval_status WHEN 'Pending' THEN 0 WHEN 'Approved' THEN 1 ELSE 2 END, d.id DESC
-    `
-    )
-    .all();
+    `, []);
   res.json({ doctors });
 });
 
-app.post('/api/admin/doctors/:id/decision', requireAuth(['admin']), (req, res) => {
+app.post('/api/admin/doctors/:id/decision', requireAuth(['admin']), async (req, res) => {
   const doctorId = Number(req.params.id);
   const { decision, reason } = req.body || {};
   if (!['Approved', 'Rejected'].includes(String(decision))) {
@@ -1290,7 +1170,7 @@ app.post('/api/admin/doctors/:id/decision', requireAuth(['admin']), (req, res) =
     return;
   }
 
-  const doc = db.prepare(`SELECT id, city FROM doctors WHERE id = ?`).get(doctorId) as
+  const doc = await queryOne(`SELECT id, city FROM doctors WHERE id = ?`, [doctorId]) as
     | { id: number; city: string }
     | undefined;
   if (!doc) {
@@ -1298,33 +1178,24 @@ app.post('/api/admin/doctors/:id/decision', requireAuth(['admin']), (req, res) =
     return;
   }
 
-  db.prepare(`UPDATE doctors SET approval_status = ?, rejection_reason = ? WHERE id = ?`).run(
-    String(decision),
-    decision === 'Rejected' ? String(reason || 'Incomplete credential proof') : null,
-    doctorId
-  );
+  await execute(`UPDATE doctors SET approval_status = ?, rejection_reason = ? WHERE id = ?`, [String(decision), decision === 'Rejected' ? String(reason || 'Incomplete credential proof') : null, doctorId]);
 
   // Seed default slots if newly approved and none exist
   if (decision === 'Approved') {
     const slotCount = (
-      db.prepare(`SELECT COUNT(*) AS c FROM availability_slots WHERE doctor_id = ?`).get(doctorId) as { c: number }
+      await queryOne(`SELECT COUNT(*) AS c FROM availability_slots WHERE doctor_id = ?`, [doctorId]) as { c: number }
     ).c;
     if (slotCount === 0) {
-      const hospRow = db
-        .prepare(`SELECT hospital_id FROM doctor_hospital WHERE doctor_id = ? LIMIT 1`)
-        .get(doctorId) as { hospital_id: number } | undefined;
+      const hospRow = await queryOne(`SELECT hospital_id FROM doctor_hospital WHERE doctor_id = ? LIMIT 1`, [doctorId]) as { hospital_id: number } | undefined;
       const fallbackHosp = hospRow
         ? hospRow.hospital_id
-        : Number((db.prepare(`SELECT id FROM hospitals LIMIT 1`).get() as { id: number }).id);
-      const insertSlot = db.prepare(
-        `INSERT OR IGNORE INTO availability_slots (doctor_id, hospital_id, slot_date, slot_time, is_available) VALUES (?, ?, ?, ?, 1)`
-      );
+        : Number((await queryOne(`SELECT id FROM hospitals LIMIT 1`, []) as { id: number }).id);
       for (let d = 0; d <= 3; d++) {
         const dt = new Date();
         dt.setDate(dt.getDate() + d);
         const dateStr = dt.toISOString().slice(0, 10);
         for (const t of ['10:00 AM', '11:30 AM', '04:30 PM']) {
-          insertSlot.run(doctorId, fallbackHosp, dateStr, t);
+          await execute(`INSERT IGNORE INTO availability_slots (doctor_id, hospital_id, slot_date, slot_time, is_available) VALUES (?, ?, ?, ?, 1)`, [doctorId, fallbackHosp, dateStr, t]);
         }
       }
     }
@@ -1360,10 +1231,8 @@ io.on('connection', (socket) => {
     profileId?: number;
   };
 
-  socket.on('appointment:join', ({ appointmentId }: { appointmentId: number }) => {
-    const appt = db
-      .prepare(`SELECT id, patient_id, doctor_id, status FROM appointments WHERE id = ?`)
-      .get(Number(appointmentId)) as { id: number; patient_id: number; doctor_id: number; status: string } | undefined;
+  socket.on('appointment:join', async ({ appointmentId }: { appointmentId: number }) => {
+    const appt = await queryOne(`SELECT id, patient_id, doctor_id, status FROM appointments WHERE id = ?`, [Number(appointmentId)]) as { id: number; patient_id: number; doctor_id: number; status: string } | undefined;
     if (!appt) return;
     const isParticipant =
       (user.role === 'patient' && user.profileId === appt.patient_id) ||
@@ -1377,12 +1246,10 @@ io.on('connection', (socket) => {
 
   socket.on(
     'chat:send',
-    ({ appointmentId, text, clientMsgId }: { appointmentId: number; text: string; clientMsgId?: string }) => {
+    async ({ appointmentId, text, clientMsgId }: { appointmentId: number; text: string; clientMsgId?: string }) => {
       const cleanText = String(text || '').trim();
       if (!cleanText) return;
-      const appt = db
-        .prepare(`SELECT id, patient_id, doctor_id, status FROM appointments WHERE id = ?`)
-        .get(Number(appointmentId)) as { id: number; patient_id: number; doctor_id: number; status: string } | undefined;
+      const appt = await queryOne(`SELECT id, patient_id, doctor_id, status FROM appointments WHERE id = ?`, [Number(appointmentId)]) as { id: number; patient_id: number; doctor_id: number; status: string } | undefined;
       if (!appt) return;
       const isParticipant =
         (user.role === 'patient' && user.profileId === appt.patient_id) ||
@@ -1391,15 +1258,18 @@ io.on('connection', (socket) => {
 
       const msgId = clientMsgId || crypto.randomUUID();
       try {
-        const res = db
-          .prepare(
-            `INSERT INTO chat_messages (appointment_id, sender_user_id, sender_role, sender_name, message_text, client_msg_id)
-             VALUES (?, ?, ?, ?, ?, ?)`
-          )
-          .run(appt.id, user.userId, user.role, user.name, cleanText, msgId);
-
-        const saved = db.prepare(`SELECT * FROM chat_messages WHERE id = ?`).get(Number(res.lastInsertRowid));
-        io.to(`appointment:${appt.id}`).emit('chat:message', saved);
+        const cacheKey = `${appt.id}:${user.userId}:${msgId}`;
+        if (hasRecentChatMessage(cacheKey)) return;
+        rememberChatMessage(cacheKey);
+        try {
+          const res = await execute(`INSERT INTO chat_messages (appointment_id, sender_user_id, sender_role, message_text)
+               VALUES (?, ?, ?, ?)`, [appt.id, user.userId, user.role, cleanText]);
+          const saved = await queryOne(`SELECT cm.*, u.full_name AS sender_name FROM chat_messages cm JOIN users u ON u.id = cm.sender_user_id WHERE cm.id = ?`, [Number(res.insertId)]);
+          io.to(`appointment:${appt.id}`).emit('chat:message', saved);
+        } catch (error) {
+          forgetChatMessage(cacheKey);
+          throw error;
+        }
       } catch {
         // Idempotent duplicate ignore
       }
@@ -1407,13 +1277,9 @@ io.on('connection', (socket) => {
   );
 
   // WebRTC Signaling Relay
-  socket.on('call:ring', ({ appointmentId, callType }: { appointmentId: number; callType: 'voice' | 'video' }) => {
+  socket.on('call:ring', async ({ appointmentId, callType }: { appointmentId: number; callType: 'voice' | 'video' }) => {
     const room = `appointment:${Number(appointmentId)}`;
-    db.prepare(`INSERT INTO call_logs (appointment_id, caller_user_id, call_type, status) VALUES (?, ?, ?, 'ringing')`).run(
-      Number(appointmentId),
-      user.userId,
-      callType === 'video' ? 'video' : 'voice'
-    );
+    await execute(`INSERT INTO call_logs (appointment_id, caller_user_id, call_type, status) VALUES (?, ?, ?, 'ringing')`, [Number(appointmentId), user.userId, callType === 'video' ? 'video' : 'voice']);
     socket.to(room).emit('call:incoming', {
       appointmentId: Number(appointmentId),
       callType,
@@ -1455,11 +1321,9 @@ io.on('connection', (socket) => {
 // ==========================================
 // SCHEDULED APPOINTMENT REMINDER JOB
 // ==========================================
-function runAppointmentReminderSweep() {
+async function runAppointmentReminderSweep() {
   const today = new Date().toISOString().slice(0, 10);
-  const upcoming = db
-    .prepare(
-      `
+  const upcoming = await queryRows(`
       SELECT a.id, a.appointment_date, a.slot_time, u.full_name AS patient_name, du.full_name AS doctor_name
       FROM appointments a
       JOIN patients p ON p.id = a.patient_id
@@ -1467,9 +1331,7 @@ function runAppointmentReminderSweep() {
       JOIN doctors d ON d.id = a.doctor_id
       JOIN users du ON du.id = d.user_id
       WHERE a.status = 'Confirmed' AND a.appointment_date >= ?
-    `
-    )
-    .all(today) as Array<{
+    `, [today]) as Array<{
     id: number;
     appointment_date: string;
     slot_time: string;
@@ -1478,26 +1340,21 @@ function runAppointmentReminderSweep() {
   }>;
 
   for (const appt of upcoming) {
-    const alreadySent = db
-      .prepare(`SELECT id FROM reminder_logs WHERE appointment_id = ? LIMIT 1`)
-      .get(appt.id);
+    const alreadySent = await queryOne(`SELECT id FROM reminder_logs WHERE appointment_id = ? LIMIT 1`, [appt.id]);
     if (!alreadySent) {
-      db.prepare(`INSERT INTO reminder_logs (appointment_id, channel, message) VALUES (?, 'In-App / SMS', ?)`).run(
-        appt.id,
-        `Reminder: Upcoming checkup with ${appt.doctor_name} on ${appt.appointment_date} at ${appt.slot_time}.`
-      );
+      await execute(`INSERT INTO reminder_logs (appointment_id, channel, message) VALUES (?, 'In-App / SMS', ?)`, [appt.id, `Reminder: Upcoming checkup with ${appt.doctor_name} on ${appt.appointment_date} at ${appt.slot_time}.`]);
     }
   }
 }
 
-runAppointmentReminderSweep();
-setInterval(runAppointmentReminderSweep, 60 * 1000);
+let reminderTimer: ReturnType<typeof setInterval> | undefined;
 
 // ==========================================
 // VITE / STATIC SERVING ON PORT 3000
 // ==========================================
 
 async function startServer() {
+  await testDatabaseConnection();
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1507,7 +1364,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', async (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
@@ -1515,7 +1372,14 @@ async function startServer() {
   const PORT = Number(process.env.PORT || 3000);
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Get Well Soon server listening on http://0.0.0.0:${PORT}`);
+    void runAppointmentReminderSweep();
+    reminderTimer = setInterval(() => void runAppointmentReminderSweep(), 60 * 1000);
   });
 }
 
-startServer();
+startServer().catch((error) => {
+  console.error('Server startup failed:', error instanceof Error ? error.message : 'unknown error');
+  process.exitCode = 1;
+  if (reminderTimer) clearInterval(reminderTimer);
+  void pool.end();
+});
