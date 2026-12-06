@@ -216,7 +216,7 @@ export const GeneralPortal: React.FC<GeneralPortalProps> = ({
                     <h3 className="text-base font-bold text-slate-900 truncate">{doc.full_name}</h3>
                     <p className="text-xs text-slate-600 truncate">{doc.degree}</p>
                     <p className="text-xs text-slate-500 font-mono-tabular">
-                      Age {doc.age} · {doc.experience_years} yrs exp · ★ {doc.rating.toFixed(1)}
+                      Age {doc.age} · {doc.experience_years} yrs exp · ★ {Number(doc.rating ?? 0).toFixed(1)}
                     </p>
                   </div>
                 </div>
@@ -273,7 +273,7 @@ export const GeneralPortal: React.FC<GeneralPortalProps> = ({
                     <span>{h.city}</span>
                     <span className="inline-flex items-center gap-1 font-mono-tabular text-slate-800 font-medium">
                       <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
-                      {h.rating.toFixed(1)}
+                      {Number(h.rating ?? 0).toFixed(1)}
                     </span>
                   </div>
                   <h3 className="text-sm font-bold text-slate-900 line-clamp-2">{h.name}</h3>

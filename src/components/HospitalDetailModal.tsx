@@ -98,7 +98,7 @@ export const HospitalDetailModal: React.FC<HospitalDetailModalProps> = ({
                 <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
                   <span className="inline-flex items-center gap-1.5 text-slate-900 font-medium">
                     <Star className="w-4 h-4 text-amber-500 fill-amber-500" />
-                    <span className="font-mono-tabular">{hospital.rating.toFixed(1)}</span> Rating
+                    <span className="font-mono-tabular">{Number(hospital.rating ?? 0).toFixed(1)}</span> Rating
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
@@ -166,7 +166,7 @@ export const HospitalDetailModal: React.FC<HospitalDetailModalProps> = ({
                             {doc.speciality} · {doc.experience_years} yrs exp
                           </p>
                           <p className="text-xs text-slate-500 font-mono-tabular">
-                            Fee ₹{doc.consultation_fee} · ★ {doc.rating.toFixed(1)}
+                            Fee ₹{doc.consultation_fee} · ★ {Number(doc.rating ?? 0).toFixed(1)}
                           </p>
                         </div>
                       </div>

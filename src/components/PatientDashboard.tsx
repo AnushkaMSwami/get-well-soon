@@ -511,7 +511,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({
                         </div>
                         <p className="text-sm font-semibold text-slate-900 line-clamp-1">{mh.name}</p>
                         <p className="text-xs text-slate-600 mt-1">
-                          {mh.city} · ★ {mh.rating.toFixed(1)} · {mh.availableSlotsCount} open slots
+                          {mh.city} · ★ {Number(mh.rating ?? 0).toFixed(1)} · {mh.availableSlotsCount} open slots
                         </p>
                       </button>
                     ))}
@@ -539,7 +539,7 @@ export const PatientDashboard: React.FC<PatientDashboardProps> = ({
                       <option value="">Choose a hospital...</option>
                       {cityHospitals.map((h) => (
                         <option key={h.id} value={h.id}>
-                          {h.name} (★ {h.rating.toFixed(1)})
+                          {h.name} (★ {Number(h.rating ?? 0).toFixed(1)})
                         </option>
                       ))}
                     </select>
