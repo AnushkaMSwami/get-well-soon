@@ -1,0 +1,9 @@
+
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://get-well-soon-gktr.onrender.com/api/$1"
+    }
+  ]
+}

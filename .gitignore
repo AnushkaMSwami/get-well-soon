@@ -9,3 +9,6 @@ coverage/
 migration-backup/
 server/*.backup.ts
 data/
+
+# Local migration credentials
+migration-backup/.env
